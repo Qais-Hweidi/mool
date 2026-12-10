@@ -9,6 +9,17 @@ Record locally without an account and optionally upload to your YouTube channel.
 - Local HEVC recordings in a folder you choose.
 - Optional YouTube uploads with a shareable link when processing finishes.
 
+## Install
+
+Download Mool from [mool.qaishweidi.com](https://mool.qaishweidi.com/), or install
+it with [Homebrew](https://brew.sh):
+
+```sh
+brew install --cask qais-hweidi/tap/mool
+```
+
+Requires macOS 15.2 or later.
+
 ## Development
 
 Requires macOS 15.2 or later and a Swift 6 toolchain. Install Apple's Command Line
@@ -40,12 +51,24 @@ Security → Open Anyway** if macOS offers it. Managed Macs may require an admin
 Maintainers with a Developer ID Application certificate can optionally set
 `MOOL_IDENTITY` and `MOOL_NOTARY_PROFILE` to sign and notarize the release.
 
-For each release, bump the three-part version in `Resources/Info.plist`, build
-both DMGs, and attach them to a public GitHub Release tagged `vX.Y.Z`. The
-website lives in the `mool/` folder of the my-site repo; its download links
-point at the release files, so update the version there. **Settings → Check for Updates…** queries the
-latest public GitHub release on demand and offers the matching DMG for manual
-installation. Private and draft releases are invisible to the app.
+To release, bump the three-part version in `Resources/Info.plist`, commit and
+push to main, then run `./make.sh release`. It builds both DMGs and publishes
+them as a public GitHub Release tagged `vX.Y.Z`.
+
+Publishing a release runs the [Sync release](.github/workflows/release.yml)
+action, which updates and pushes:
+
+- the [Homebrew cask](https://github.com/Qais-Hweidi/homebrew-tap) (version,
+  checksums, minimum macOS), and
+- the website in the `mool/` folder of the my-site repo (download links,
+  version, minimum macOS). Pushing it deploys the site.
+
+It runs [`scripts/sync-release.sh`](scripts/sync-release.sh) and can be rerun
+from the Actions tab for any tag. Prereleases are skipped.
+
+**Settings → Check for Updates…** queries the latest public GitHub release on
+demand and offers the matching DMG for manual installation. Private and draft
+releases are invisible to the app.
 
 ## Project layout
 
@@ -54,6 +77,8 @@ installation. Private and draft releases are invisible to the app.
   Keychain helper and its interface.
 - `Tests`: recording, upload, and Keychain integration checks.
 - `Resources`: app metadata and icon.
+- `scripts/sync-release.sh` and `.github/workflows/release.yml`: release
+  automation for Homebrew and the website.
 - `SPEC.md`: design and implementation notes.
 - `docs/youtube-internals.md`: how YouTube uploads, sign-in and Keychain storage work.
 

@@ -3,6 +3,7 @@
 #
 #   ./make.sh            build only → build/Mool.app
 #   ./make.sh dmg        package Apple Silicon and Intel downloads → build/downloads/
+#   ./make.sh release    build the DMGs and publish the GitHub release for this version
 #   ./make.sh run        build, reveal the dev copy in Finder
 #   ./make.sh install    build, replace /Applications/Mool.app, reveal it
 #   ./make.sh logs       live log stream (all levels) from the running Mool
@@ -18,6 +19,26 @@ SUBSYSTEM="com.hweidiqais.mool"
 MOOL_OAUTH_CONFIG="${MOOL_YOUTUBE_OAUTH_JSON:-$HOME/Library/Application Support/Mool/YouTubeOAuth.json}"
 
 case "${1:-}" in
+release)
+	# Publish the version in Resources/Info.plist from a clean, pushed main.
+	# The "Sync release" GitHub Action then updates Homebrew and the website.
+	version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)"
+	tag="v$version"
+	[ "$(git branch --show-current)" = main ] || { echo "Release from main." >&2; exit 1; }
+	[ -z "$(git status --porcelain)" ] || { echo "Commit or stash your changes first." >&2; exit 1; }
+	git fetch -q origin main
+	[ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || { echo "Push main first (local and origin/main differ)." >&2; exit 1; }
+	if gh release view "$tag" >/dev/null 2>&1; then
+		echo "$tag is already released. Bump CFBundleShortVersionString in Resources/Info.plist." >&2
+		exit 1
+	fi
+	"$0" dmg
+	gh release create "$tag" --target "$(git rev-parse HEAD)" --title "Mool $version" --generate-notes \
+		"build/downloads/Mool-$version-arm64.dmg" "build/downloads/Mool-$version-x86_64.dmg"
+	echo "Released $tag. Homebrew and the website update in a minute:"
+	echo "  https://github.com/Qais-Hweidi/mool/actions/workflows/release.yml"
+	exit 0
+	;;
 logs)
 	exec log stream --predicate "subsystem == \"$SUBSYSTEM\"" --info --style compact
 	;;

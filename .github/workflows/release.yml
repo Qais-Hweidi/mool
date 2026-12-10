@@ -1,0 +1,60 @@
+# When a Mool release is published, point the Homebrew cask
+# (Qais-Hweidi/homebrew-tap) and the website (Qais-Hweidi/my-site, mool/)
+# at it, then commit and push both. Pushing my-site deploys the site.
+#
+# Secrets: TAP_DEPLOY_KEY and SITE_DEPLOY_KEY are private SSH keys whose
+# public halves are write-enabled deploy keys on those two repos.
+name: Sync release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to sync, like v0.1.0
+        required: true
+
+concurrency: sync-release
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Qais-Hweidi/homebrew-tap
+          ssh-key: ${{ secrets.TAP_DEPLOY_KEY }}
+          path: tap
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Qais-Hweidi/my-site
+          ssh-key: ${{ secrets.SITE_DEPLOY_KEY }}
+          path: site
+
+      - name: Update cask and site
+        run: scripts/sync-release.sh "$TAG" tap site
+
+      - name: Commit and push
+        run: |
+          for dir in tap site; do
+            cd "$GITHUB_WORKSPACE/$dir"
+            if git diff --quiet; then
+              echo "$dir: already up to date"
+              continue
+            fi
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -am "Mool ${TAG#v}"
+            git push
+          done
