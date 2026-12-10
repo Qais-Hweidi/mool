@@ -3,6 +3,8 @@
 Mool is a free macOS menu-bar recorder built by [Qais](https://qaishweidi.com).
 Record locally without an account and optionally upload to your YouTube channel.
 
+[![Mool walkthrough: record with the camera bubble, upload to YouTube, and copy the link](docs/walkthrough.webp)](https://mool.qaishweidi.com/#walkthrough)
+
 - Screen or window capture with an optional draggable camera bubble.
 - Configurable resolution and frame rate, microphone and system audio.
 - A 3–2–1 countdown and floating controls for pause, resume, restart, and delete.
@@ -79,6 +81,8 @@ releases are invisible to the app.
 - `Resources`: app metadata and icon.
 - `scripts/sync-release.sh` and `.github/workflows/release.yml`: release
   automation for Homebrew and the website.
+- `docs/walkthrough.webp`: the README walkthrough, made from the website's
+  `walkthrough-dark.mp4`.
 - `SPEC.md`: design and implementation notes.
 - `docs/youtube-internals.md`: how YouTube uploads, sign-in and Keychain storage work.
 
