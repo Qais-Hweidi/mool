@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import Foundation
 
 enum CaptureMode: String, CaseIterable, Identifiable, Sendable {
@@ -115,7 +116,7 @@ final class Settings: ObservableObject {
             "background": BackgroundMode.none.rawValue,
             "bubbleSize": BubbleSize.medium.rawValue,
             "bubbleEnabled": true,
-            "mirror": false,
+            "mirror": true,
             "micEnabled": true,
             "systemAudioEnabled": true,
         ])
@@ -141,23 +142,36 @@ final class Settings: ObservableObject {
     /// Resolved mic UID. Falls back to the *built-in* mic rather than the system
     /// default — a Bluetooth headset default is 16 kHz HFP, telephone quality.
     var resolvedMicDeviceID: String? {
-        if let id = micDeviceID, AudioDevices.inputs.contains(where: { $0.uniqueID == id }) {
+        if let id = micDeviceID, AudioDevices.shared.inputs.contains(where: { $0.uniqueID == id }) {
             return id
         }
-        return AudioDevices.builtIn?.uniqueID
+        return AudioDevices.shared.builtIn?.uniqueID
     }
 }
 
-enum AudioDevices {
-    static var inputs: [AVCaptureDevice] {
-        AVCaptureDevice.DiscoverySession(
+@MainActor
+final class AudioDevices: ObservableObject {
+    static let shared = AudioDevices()
+    private let discovery: AVCaptureDevice.DiscoverySession
+    private var observation: NSKeyValueObservation?
+    @Published private(set) var inputs: [AVCaptureDevice]
+
+    private init() {
+        discovery = AVCaptureDevice.DiscoverySession(
             deviceTypes: [.microphone, .external],
             mediaType: .audio,
             position: .unspecified
-        ).devices
+        )
+        inputs = discovery.devices
+        observation = discovery.observe(\.devices) { [weak self] _, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.inputs = self.discovery.devices
+            }
+        }
     }
 
-    static var builtIn: AVCaptureDevice? {
+    var builtIn: AVCaptureDevice? {
         let all = inputs
         return all.first { $0.uniqueID == "BuiltInMicrophoneDevice" }
             ?? all.first { $0.localizedName.localizedCaseInsensitiveContains("MacBook") }

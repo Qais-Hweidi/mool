@@ -68,8 +68,8 @@ enum YouTubeHTTP {
         let detail = json?["error"] as? [String: Any]
         let reason = (detail?["errors"] as? [[String: Any]])?.first?["reason"] as? String
         let knownReasons = [
-            "quotaExceeded": "Mool's shared YouTube API quota has been reached. Try again after the daily reset.",
-            "dailyLimitExceeded": "Mool's shared YouTube API quota has been reached. Try again after the daily reset.",
+            "quotaExceeded": "Your Google Cloud project has reached its YouTube API quota. Try again after the daily reset.",
+            "dailyLimitExceeded": "Your Google Cloud project has reached its YouTube API quota. Try again after the daily reset.",
             "uploadLimitExceeded": "Your YouTube channel's upload limit has been reached. Try again later.",
             "accessNotConfigured": "Enable YouTube Data API v3 in this Google Cloud project, then try again.",
             "youtubeSignupRequired": "Create a YouTube channel for this Google account, then connect again.",
@@ -156,10 +156,8 @@ final class YouTubeAPI {
         request.setValue("application/json; charset=UTF-8", forHTTPHeaderField: "Content-Type")
         request.setValue("video/quicktime", forHTTPHeaderField: "X-Upload-Content-Type")
         request.setValue(String(size), forHTTPHeaderField: "X-Upload-Content-Length")
-        let cleanTitle = String(title.replacingOccurrences(of: "<", with: "")
-            .replacingOccurrences(of: ">", with: "").prefix(100))
         request.httpBody = try JSONSerialization.data(withJSONObject: [
-            "snippet": ["title": cleanTitle.isEmpty ? "Mool recording" : cleanTitle, "categoryId": "22", "description": description],
+            "snippet": ["title": title.isEmpty ? "Mool recording" : title, "categoryId": "22", "description": description],
             "status": ["privacyStatus": privacy.rawValue],
         ])
         let result = try await send(request)

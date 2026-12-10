@@ -31,6 +31,7 @@ final class ScreenRecorder: NSObject {
         case windowGone
         case bubbleGone
         case cameraRequiresDirectCapture
+        case finalizationTimeout
 
         var errorDescription: String? {
             switch self {
@@ -38,6 +39,7 @@ final class ScreenRecorder: NSObject {
             case .windowGone: "The window to record is gone or not on screen. Choose again."
             case .bubbleGone: "The camera bubble is not on screen."
             case .cameraRequiresDirectCapture: "Camera-only recording requires the camera recorder."
+            case .finalizationTimeout: "The recording did not finish saving in time. Its files are kept for recovery."
             }
         }
     }
@@ -54,8 +56,9 @@ final class ScreenRecorder: NSObject {
     private var finish: CheckedContinuation<Void, Error>?
     /// Set when the recording finishes before anyone is waiting on it.
     private var finishResult: Result<Void, Error>?
-
-    var isRunning: Bool { stream != nil }
+    private var stopTask: Task<URL?, Error>?
+    private var sessionDirectory: URL?
+    private var sessionDimensions: (width: Int, height: Int)?
 
     /// Bytes written so far, for the popover readout.
     var recordedFileSize: Int { recordingOutput?.recordedFileSize ?? 0 }
@@ -68,6 +71,11 @@ final class ScreenRecorder: NSObject {
 
     func start(_ req: Request) async throws -> URL {
         precondition(stream == nil, "already recording")
+        stopTask = nil
+        if sessionDirectory != req.outputDirectory {
+            sessionDimensions = nil
+            sessionDirectory = req.outputDirectory
+        }
 
         let content = try await SCShareableContent.excludingDesktopWindows(
             false, onScreenWindowsOnly: true)
@@ -120,15 +128,15 @@ final class ScreenRecorder: NSObject {
         let scale = CGFloat(filter.pointPixelScale)
         let rect = sourceRect ?? filter.contentRect
         if let sourceRect { config.sourceRect = sourceRect }
-        let dimensions = req.screenResolution.dimensions(for: CGSize(width: rect.width * scale, height: rect.height * scale))
+        let dimensions = sessionDimensions ?? req.screenResolution.dimensions(for: CGSize(width: rect.width * scale, height: rect.height * scale))
         config.width = dimensions.width
         config.height = dimensions.height
         config.captureResolution = .best
-        config.scalesToFit = req.screenResolution != .native
+        config.scalesToFit = sessionDimensions != nil || req.screenResolution != .native
         config.preservesAspectRatio = true
         config.minimumFrameInterval = CMTime(value: 1, timescale: req.fps)
         config.queueDepth = 6
-        config.showsCursor = req.mode == .screen
+        config.showsCursor = true
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.colorSpaceName = CGColorSpace.sRGB
         // Audio: both tracks come from SCK, no loopback driver.
@@ -149,7 +157,7 @@ final class ScreenRecorder: NSObject {
             codec=\(recConfig.videoCodecType.rawValue, privacy: .public) \
             file=\(recConfig.outputFileType.rawValue, privacy: .public) \
             mic=\(req.captureMic) sys=\(req.captureSystemAudio) \
-            url=\(url.path, privacy: .public)
+            url=\(url.path, privacy: .private)
             """)
 
         finishResult = nil
@@ -168,6 +176,7 @@ final class ScreenRecorder: NSObject {
             try? await stream.stopCapture()
             throw error
         }
+        sessionDimensions = dimensions
         return url
     }
 
@@ -176,16 +185,21 @@ final class ScreenRecorder: NSObject {
     /// pretending a file was written.
     @discardableResult
     func stop() async throws -> URL? {
-        guard let stream else { return nil }
+        if let stopTask { return try await stopTask.value }
+        guard recordingOutput != nil else { return nil }
+        let stream = stream
         self.stream = nil
         let url = outputURL
-
-        do { try await stream.stopCapture() } catch {
-            Self.log.error("stopCapture: \(error.localizedDescription, privacy: .public)")
+        let task = Task<URL?, Error> {
+            do { try await stream?.stopCapture() } catch {
+                Self.log.error("stopCapture: \(error.localizedDescription, privacy: .private)")
+            }
+            defer { recordingOutput = nil }
+            try await waitForFinish(timeout: 10)
+            return url
         }
-        defer { recordingOutput = nil }
-        try await waitForFinish(timeout: 10)
-        return url
+        stopTask = task
+        return try await task.value
     }
 
     /// The delegate can fire before or after we start waiting, and on a bad day
@@ -200,7 +214,7 @@ final class ScreenRecorder: NSObject {
             try? await Task.sleep(for: .seconds(timeout))
             guard !Task.isCancelled else { return }
             Self.log.error("timed out waiting for recordingOutputDidFinishRecording")
-            self?.resumeFinish(.success(()))
+            self?.resumeFinish(.failure(Failure.finalizationTimeout))
         }
         defer { watchdog.cancel() }
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
@@ -271,17 +285,20 @@ final class ScreenRecorder: NSObject {
 
 extension ScreenRecorder: SCStreamDelegate {
     nonisolated func stream(_ stream: SCStream, didStopWithError error: Error) {
-        Self.log.error("stream stopped: \(error.localizedDescription, privacy: .public)")
+        Self.log.error("stream stopped: \(error.localizedDescription, privacy: .private)")
         Task { @MainActor in
             // `stop()` clears `stream` before calling stopCapture, so a non-nil
             // stream here means nobody asked for this.
             // A late callback from a paused segment must not stop its successor.
             guard self.stream === stream else { return }
             self.stream = nil
-            let url = self.outputURL
-            try? await self.waitForFinish(timeout: 5)   // let SCRecordingOutput finalise
-            self.recordingOutput = nil
-            self.onStreamEnded?(url, error)
+            let onStreamEnded = self.onStreamEnded
+            do {
+                let url = try await self.stop()
+                onStreamEnded?(url, error)
+            } catch {
+                onStreamEnded?(nil, error)
+            }
         }
     }
 
@@ -308,10 +325,14 @@ extension ScreenRecorder: SCRecordingOutputDelegate {
     }
 
     nonisolated func recordingOutput(_ recordingOutput: SCRecordingOutput, didFailWithError error: Error) {
-        Self.log.error("recording failed: \(error.localizedDescription, privacy: .public) \((error as NSError).domain, privacy: .public) \((error as NSError).code)")
+        Self.log.error("recording failed: \(error.localizedDescription, privacy: .private) \((error as NSError).domain, privacy: .public) \((error as NSError).code)")
         Task { @MainActor in
             guard self.recordingOutput === recordingOutput else { return }
             self.resumeFinish(.failure(error))
+            guard self.stream != nil else { return }
+            let onStreamEnded = self.onStreamEnded
+            _ = try? await self.stop()
+            onStreamEnded?(nil, error)
         }
     }
 }

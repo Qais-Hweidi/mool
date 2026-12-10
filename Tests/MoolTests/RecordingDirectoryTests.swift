@@ -4,11 +4,11 @@ import Testing
 
 struct RecordingDirectoryTests {
     @Test @MainActor func recordingFolderPersistsAcrossSettingsInstances() throws {
-        let suite = "MoolTests-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let test = try TestDefaults("MoolTests")
+        defer { test.remove() }
+        let defaults = test.defaults
         let settings = Settings(defaults: defaults)
-        #expect(settings.recordingDirectory == Settings.defaultRecordingDirectory)
+        #expect(settings.recordingDirectory.standardizedFileURL == FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads", isDirectory: true).standardizedFileURL)
 
         let folder = FileManager.default.temporaryDirectory
             .appendingPathComponent("My recordings", isDirectory: true)

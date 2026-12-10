@@ -174,7 +174,19 @@ struct YouTubeTests {
     @Test @MainActor func legacyUploadJobDefaultsToUnlisted() throws {
         let data = Data(#"{"file":"file:///tmp/demo.mov","size":12,"modified":0,"channelID":"test"}"#.utf8)
         let job = try JSONDecoder().decode(YouTubeUpload.Job.self, from: data)
-        #expect((job.options ?? .init()).privacy == .unlisted)
+        #expect(job.effectiveOptions.privacy == .unlisted)
+    }
+
+    @Test func uploadChunkReadsRequestedOffsetAndRejectsShortRead() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data([0, 1, 2, 3, 4]).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        #expect(try await YouTubeUpload.readChunk(file: file, offset: 2, count: 2) == Data([2, 3]))
+        await #expect(throws: YouTubeError.self) {
+            try await YouTubeUpload.readChunk(file: file, offset: 4, count: 2)
+        }
     }
 
 }

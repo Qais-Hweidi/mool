@@ -2,6 +2,7 @@
 # Build Mool.app. No Xcode: swift build -> hand-rolled bundle -> codesign.
 #
 #   ./make.sh            build only → build/Mool.app
+#   ./make.sh dmg        package Apple Silicon and Intel downloads → build/downloads/
 #   ./make.sh run        build, reveal the dev copy in Finder
 #   ./make.sh install    build, replace /Applications/Mool.app, reveal it
 #   ./make.sh logs       live log stream (all levels) from the running Mool
@@ -57,6 +58,20 @@ diag)
 	;;
 esac
 
+if [ "${1:-}" = dmg ]; then
+    # Each build stages a fresh bundle, independent of the personal app in build/.
+    if [ -z "${2:-}" ]; then
+        "$0" dmg arm64
+        exec "$0" dmg x86_64
+    fi
+    case "$2" in arm64|x86_64) ;; *) echo "Expected arm64 or x86_64." >&2; exit 1 ;; esac
+    CONFIG=release
+    mkdir -p build
+    STAGE="$(mktemp -d "$PWD/build/dmg.XXXXXX")"
+    trap 'rm -rf "$STAGE"' EXIT
+    APP="$STAGE/volume/Mool.app"
+fi
+
 # Regenerate the icon whenever its source changes (or on demand: ./make.sh icon).
 if [ ! -f Resources/AppIcon.icns ] || [ Resources/MakeIcon.swift -nt Resources/AppIcon.icns ] \
 	|| [ "${1:-}" = "icon" ]; then
@@ -65,8 +80,12 @@ if [ ! -f Resources/AppIcon.icns ] || [ Resources/MakeIcon.swift -nt Resources/A
 	echo "regenerated Resources/AppIcon.icns"
 fi
 
-swift build -c "$CONFIG"
-BIN="$(swift build -c "$CONFIG" --show-bin-path)/Mool"
+build_args=(-c "$CONFIG")
+if [ "${1:-}" = dmg ]; then
+    build_args+=(--arch "$2" --scratch-path ".build/dmg-$2")
+fi
+swift build "${build_args[@]}"
+BIN="$(swift build "${build_args[@]}" --show-bin-path)/Mool"
 KEYCHAIN_BIN="$(dirname "$BIN")/MoolKeychainService"
 
 rm -rf "$APP"
@@ -91,10 +110,10 @@ cp Resources/KeychainService-Info.plist "$KEYCHAIN_APP/Contents/Info.plist"
 # installed-app clients as public; account tokens are never bundled (Keychain only).
 # The local developer configuration survives subsequent builds. Set
 # MOOL_YOUTUBE_OAUTH_JSON to use a different Desktop client configuration.
-if [ -f "$MOOL_OAUTH_CONFIG" ]; then
+if [ "${1:-}" != dmg ] && [ -f "$MOOL_OAUTH_CONFIG" ]; then
 	cp "$MOOL_OAUTH_CONFIG" "$APP/Contents/Resources/YouTubeOAuth.json"
 	chmod 644 "$APP/Contents/Resources/YouTubeOAuth.json"
-elif [ -n "${MOOL_YOUTUBE_OAUTH_JSON:-}" ]; then
+elif [ "${1:-}" != dmg ] && [ -n "${MOOL_YOUTUBE_OAUTH_JSON:-}" ]; then
 	echo "The specified Desktop OAuth JSON file does not exist." >&2
 	exit 1
 fi
@@ -109,13 +128,43 @@ else
 	echo "Signing identity '$IDENTITY' not found. Restore it before building Mool." >&2
 	exit 1
 fi
-codesign -s "$SIGN" --force --options runtime --timestamp=none "$KEYCHAIN_APP" >/dev/null 2>&1
-codesign -s "$SIGN" --force --timestamp=none "$APP" >/dev/null 2>&1
+timestamp=--timestamp=none
+if [[ "$SIGN" == "Developer ID Application:"* ]]; then timestamp=--timestamp; fi
+codesign -s "$SIGN" --force --options runtime "$timestamp" "$KEYCHAIN_APP" >/dev/null 2>&1
+codesign -s "$SIGN" --force --options runtime --entitlements Resources/Mool.entitlements "$timestamp" "$APP" >/dev/null 2>&1
 codesign --verify --deep --strict "$APP"
 
 echo "built $APP  (signed: $SIGN)"
 
 case "${1:-}" in
+dmg)
+    version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
+    filename="Mool-$version-$2.dmg"
+    lipo -verify_arch "$2" "$APP/Contents/MacOS/Mool"
+    lipo -verify_arch "$2" "$KEYCHAIN_APP/Contents/MacOS/MoolKeychainService"
+    ln -s /Applications "$STAGE/volume/Applications"
+    # Background and icon layout for the Finder window (see Resources/DMG).
+    cp Resources/DMG/background.tiff "$STAGE/volume/.background.tiff"
+    cp Resources/DMG/DS_Store "$STAGE/volume/.DS_Store"
+    hdiutil create -quiet -fs HFS+ -format UDZO -volname "Mool" \
+        -srcfolder "$STAGE/volume" "$STAGE/$filename"
+    # Gatekeeper refuses to even mount a downloaded DMG signed by an untrusted
+    # certificate such as MoolDev, but mounts an unsigned one; the app inside
+    # still gets its own check. So only a Developer ID signs the DMG.
+    if [ "$timestamp" = --timestamp ]; then
+        codesign -s "$SIGN" "$timestamp" "$STAGE/$filename"
+    fi
+    if [ -n "${MOOL_NOTARY_PROFILE:-}" ]; then
+        xcrun notarytool submit "$STAGE/$filename" --keychain-profile "$MOOL_NOTARY_PROFILE" --wait
+        xcrun stapler staple "$STAGE/$filename"
+        xcrun stapler validate "$STAGE/$filename"
+    fi
+    hdiutil verify -quiet "$STAGE/$filename"
+    mkdir -p build/downloads
+    mv -f "$STAGE/$filename" "build/downloads/$filename"
+    echo "Packaged build/downloads/$filename"
+    ;;
+
 run)
 	pkill -x Mool 2>/dev/null || true
 	sleep 0.3

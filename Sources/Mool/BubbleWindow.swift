@@ -24,7 +24,26 @@ private final class RenderParams: @unchecked Sendable {
     }
 }
 
-private struct SendableImage: @unchecked Sendable { let cg: CGImage }
+/// At most one presentation is queued; stalled UI retains only the latest frame.
+final class LatestPreviewFrame: @unchecked Sendable {
+    private let lock = NSLock()
+    private var image: CGImage?
+
+    func offer(_ image: CGImage) -> Bool {
+        lock.withLock {
+            let needsPresentation = self.image == nil
+            self.image = image
+            return needsPresentation
+        }
+    }
+
+    func take() -> CGImage? {
+        lock.withLock {
+            defer { image = nil }
+            return image
+        }
+    }
+}
 
 /// Circular overlay for screen capture; a 16:9 preview for camera-only capture.
 /// SCK includes the circle in screen mode; camera-only saves the processed frames directly.
@@ -35,6 +54,7 @@ final class BubbleWindow: NSPanel, BurnedIn {
     private let segmenter = Segmenter()
     private let params = RenderParams()
     private let imageLayer = CALayer()
+    private let previewFrame = LatestPreviewFrame()
     private var cancellables = Set<AnyCancellable>()
     private let settings = Settings.shared
     private var cameraOnly = false
@@ -91,9 +111,12 @@ final class BubbleWindow: NSPanel, BurnedIn {
             guard let cg = self.segmenter.render(frame, config: p.config, sidePx: p.sidePx)
             else { return }
             p.recordingWriter?.appendVideo(cg, at: frame.time)
-            let box = SendableImage(cg: cg)
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated { self.present(box.cg) }
+            guard self.previewFrame.offer(cg) else { return }
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, let image = self.previewFrame.take() else { return }
+                    self.present(image)
+                }
             }
         }
         camera.onSystemEffectsChange = { [weak self] active in

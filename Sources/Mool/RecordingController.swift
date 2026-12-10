@@ -44,6 +44,7 @@ final class RecordingController: ObservableObject {
     private let recorder: any RecordingBackend
     private let cameraRecorder: any RecordingBackend
     private var recordingMode: CaptureMode = .screen
+    private var segmentGeneration = 0
     private var session: RecordingSession?
     private var recordingRequest: ScreenRecorder.Request?
     private var uploadThisRecording = false
@@ -53,9 +54,12 @@ final class RecordingController: ObservableObject {
     private(set) var bubble: BubbleWindow?
     /// Stay camera-off until controls or recording are explicitly opened.
     /// Temporary dismissal, separate from the saved camera preference.
-    private var previewDismissed = true
+    private enum PreviewState { case dismissed, hiddenByUser, open }
+    private var previewState = PreviewState.dismissed
     private var ticker: Timer?
     private let countdownTick: () async throws -> Void
+    private let preparePreview: (() async -> Bool)?
+    private let screenCaptureAccess: () async -> Bool
 
     /// Supplied by the app delegate; the bubble's right-click menu.
     var contextMenu: (() -> NSMenu)?
@@ -76,17 +80,15 @@ final class RecordingController: ObservableObject {
 
     init(settings: Settings = .shared, recorder: any RecordingBackend = ScreenRecorder(),
          cameraRecorder: any RecordingBackend = CameraRecorder(),
+         preparePreview: (() async -> Bool)? = nil,
+         screenCaptureAccess: @escaping () async -> Bool = RecordingController.ensureScreenCaptureAccess,
          countdownTick: @escaping () async throws -> Void = { try await Task.sleep(for: .seconds(1)) }) {
         self.settings = settings
         self.recorder = recorder
         self.cameraRecorder = cameraRecorder
         self.countdownTick = countdownTick
-        recorder.onStreamEnded = { [weak self] url, error in
-            self?.streamEnded(url: url, error: error)
-        }
-        cameraRecorder.onStreamEnded = { [weak self] url, error in
-            self?.streamEnded(url: url, error: error)
-        }
+        self.preparePreview = preparePreview
+        self.screenCaptureAccess = screenCaptureAccess
     }
 
     /// YouTube initialization reads Keychain; never trigger it at app startup.
@@ -112,7 +114,6 @@ final class RecordingController: ObservableObject {
     func start() async {
         guard phase == .idle else { return }
         errorMessage = nil
-        previewDismissed = false
         phase = .preparing
         let outputDirectory = settings.recordingDirectory
         var isDirectory: ObjCBool = false
@@ -131,7 +132,7 @@ final class RecordingController: ObservableObject {
                 try await YouTubeUpload.shared.prepareRecording()
             }
             catch YouTubeUpload.RecordingPreparationError.uploadPending {
-                fail(nil)
+                fail("A YouTube upload is already pending. Turn off Upload to YouTube to record locally, or finish or dismiss that upload first.")
                 return
             }
             catch { fail(error.localizedDescription); return }
@@ -143,16 +144,37 @@ final class RecordingController: ObservableObject {
             return
         }
 
+        // ScreenCaptureKit would only ask for this once capture starts, after
+        // the countdown. Camera-only uses it for microphone and system audio.
+        let needsScreenCapture = settings.mode == .screen || settings.micEnabled || settings.systemAudioEnabled
+        if needsScreenCapture, await !screenCaptureAccess() {
+            fail("Allow Mool in System Settings → Privacy & Security → Screen & System Audio Recording, then click Record again.")
+            return
+        }
+
         if settings.mode == .screen, settings.source.isWindow {
-            await refreshSource()   // resets to .activeDisplay if the window closed
-            if !settings.source.isWindow {
-                fail("The window you picked is gone. Choose again.")
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                if case .window(let id) = settings.source,
+                   !content.windows.contains(where: { $0.windowID == id }) {
+                    throw ScreenRecorder.Failure.windowGone
+                }
+            } catch {
+                fail(Self.describe(error))
                 return
             }
         }
 
-        await refreshBubble()
-        if settings.mode == .cameraOnly, bubble?.isVisible != true {
+        // Hiding the idle bubble lasts until recording starts. The checkbox
+        // controls screen recordings, and camera-only always needs its preview.
+        previewState = .open
+        let previewReady: Bool
+        if let preparePreview { previewReady = wantsBubble ? await preparePreview() : false }
+        else {
+            await refreshBubble()
+            previewReady = bubble?.isVisible == true
+        }
+        if settings.mode == .cameraOnly, !previewReady {
             fail(warning ?? "Camera is unavailable. Check the camera and try again.")
             return
         }
@@ -167,7 +189,7 @@ final class RecordingController: ObservableObject {
         req.captureSystemAudio = settings.systemAudioEnabled
         req.screenResolution = settings.screenResolution
         req.cameraProfile = settings.cameraProfile
-        req.fps = Int32(settings.mode == .cameraOnly ? settings.cameraFrameRate.rawValue : settings.screenFrameRate.rawValue)
+        req.fps = Int32(settings.screenFrameRate.rawValue)
 
         // Keep the source fixed when the user moves the toolbar to another display.
         if req.source == .activeDisplay,
@@ -189,9 +211,8 @@ final class RecordingController: ObservableObject {
             let session = try RecordingSession(destination: outputDirectory)
             self.session = session
             req.outputDirectory = session.directory
-            recordingMode = settings.mode
+            recordingMode = req.mode
             showRecordingToolbar?() // Must exist before ScreenCaptureKit enumerates excluded windows.
-            req.excludedWindowIDs = chromeWindowIDs()
             recordingRequest = req
             try await startSegment()
         } catch {
@@ -202,18 +223,32 @@ final class RecordingController: ObservableObject {
     private func startSegment() async throws {
         guard var req = recordingRequest else { return }
         req.excludedWindowIDs = chromeWindowIDs()
-        if recordingMode == .cameraOnly {
-            try await cameraRecorder.startSegment(req, bubble: bubble)
-        } else {
-            try await recorder.startSegment(req, bubble: bubble)
+        segmentGeneration += 1
+        let generation = segmentGeneration
+        var endedDuringStart: (URL?, Error)?
+        activeRecorder.onStreamEnded = { [weak self] url, error in
+            guard let self, self.segmentGeneration == generation else { return }
+            if self.phase == .preparing {
+                endedDuringStart = (url, error)
+            } else {
+                self.streamEnded(url: url, error: error)
+            }
         }
+        try await activeRecorder.startSegment(req, bubble: bubble)
         phase = .recording
-        startTicker()
+        if let (url, error) = endedDuringStart {
+            streamEnded(url: url, error: error)
+        } else {
+            startTicker()
+        }
+    }
+
+    private var activeRecorder: any RecordingBackend {
+        recordingMode == .cameraOnly ? cameraRecorder : recorder
     }
 
     private func stopSegment() async throws -> URL? {
-        if recordingMode == .cameraOnly { return try await cameraRecorder.stop() }
-        return try await recorder.stop()
+        return try await activeRecorder.stop()
     }
 
     func pauseRecording() async {
@@ -250,9 +285,9 @@ final class RecordingController: ObservableObject {
         stopTicker()
         do {
             if wasRecording { try await session.append(stopSegment()) }
-            let url = try await session.finish()
+            _ = try await session.finish()
             self.session = nil
-            finished(url: url, error: nil)
+            finished(session, error: nil)
         } catch {
             recoverSession(error)
         }
@@ -290,7 +325,8 @@ final class RecordingController: ObservableObject {
 
     /// Preserve all captured sections if capture or final assembly fails.
     private func recoverSession(_ error: Error) {
-        let recoveryDirectory = session?.directory
+        let removed = (try? session?.discardIfEmpty()) == true
+        let recoveryDirectory = removed ? nil : session?.directory
         session = nil
         recordingRequest = nil
         uploadThisRecording = false
@@ -307,30 +343,35 @@ final class RecordingController: ObservableObject {
         Task {
             do {
                 try await session.append(url)
-                let result = try await session.finish()
+                _ = try await session.finish()
                 self.session = nil
-                finished(url: result, error: ScreenRecorder.isUserStop(error) ? nil : error)
+                finished(session, error: ScreenRecorder.isUserStop(error) ? nil : error)
             } catch { recoverSession(error) }
         }
     }
 
-    private func finished(url: URL?, error: Error?) {
+    private func finished(_ session: RecordingSession, error: Error?) {
         hideRecordingToolbar?()
         recordingRequest = nil
         phase = .idle
-        if let error {
-            errorMessage = Self.describe(error)
-        } else if let url, FileManager.default.fileExists(atPath: url.path) {
+        errorMessage = error.map(Self.describe)
+        if let warning = session.warning { errorMessage = [errorMessage, warning].compactMap { $0 }.joined(separator: " ") }
+        let url = session.outputURL
+        if FileManager.default.fileExists(atPath: url.path) {
+            revealFile(url)
             if uploadThisRecording {
-                YouTubeUpload.shared.enqueue(url, options: uploadOptions)
-            } else {
-                revealFile(url)
+                if error == nil && !session.omittedSection {
+                    YouTubeUpload.shared.enqueue(url, options: uploadOptions)
+                } else {
+                    errorMessage = [errorMessage, "Automatic YouTube upload was skipped."].compactMap { $0 }.joined(separator: " ")
+                }
             }
         } else {
             errorMessage = "The recording produced no file. If macOS asked for "
                 + "access to your recording folder and it was declined, allow it in "
                 + "System Settings → Privacy & Security → Files and Folders."
         }
+        if errorMessage != nil { showControls?() }
         if !wantsBubble { bubble?.hide() }
         uploadThisRecording = false
     }
@@ -339,19 +380,35 @@ final class RecordingController: ObservableObject {
 
     func dismissPreview() {
         guard !isBusy else { return }
-        previewDismissed = true
+        if previewState != .hiddenByUser { previewState = .dismissed }
         hideControls?()
         bubble?.hide()
     }
 
     func restorePreview() {
         prepareYouTube()
-        previewDismissed = false
+        guard previewState != .hiddenByUser else { return }
+        previewState = .open
+        Task { await refreshBubble() }
+    }
+
+    func hideCameraBubble() {
+        guard !isBusy else { return }
+        previewState = .hiddenByUser
+        bubble?.hide()
+    }
+
+    func showCameraBubble() {
+        guard !isBusy else { return }
+        previewState = .open
+        if settings.mode == .screen && !settings.bubbleEnabled {
+            settings.bubbleEnabled = true
+        }
         Task { await refreshBubble() }
     }
 
     private var wantsBubble: Bool {
-        !previewDismissed && (settings.bubbleEnabled || settings.mode == .cameraOnly)
+        previewState == .open && (settings.bubbleEnabled || settings.mode == .cameraOnly)
     }
 
     /// The bubble is live outside recording too, so you can frame yourself.
@@ -406,7 +463,7 @@ final class RecordingController: ObservableObject {
             defer { pickerBusy = false }
             do {
                 if let pick = try await picker.pick(excludingWindowIDs: chromeWindowIDs()) {
-                    Self.log.notice("picked \(String(describing: pick.source), privacy: .public) \"\(pick.label, privacy: .public)\"")
+                    Self.log.notice("picked \(String(describing: pick.source), privacy: .public) \"\(pick.label, privacy: .private)\"")
                     settings.source = pick.source
                     settings.sourceLabel = pick.label
                     sourceThumbnail = nil
@@ -469,7 +526,7 @@ final class RecordingController: ObservableObject {
                 let filter = SCContentFilter(display: d, excludingWindows: excluded)
                 sourceThumbnail = try await ScreenRecorder.thumbnail(of: filter)
             } catch {
-                Self.log.error("thumbnail: \(error.localizedDescription, privacy: .public)")
+                Self.log.error("thumbnail: \(error.localizedDescription, privacy: .private)")
             }
 
         case .window(let id):
@@ -486,7 +543,7 @@ final class RecordingController: ObservableObject {
                 let filter = SCContentFilter(desktopIndependentWindow: w)
                 sourceThumbnail = try await ScreenRecorder.thumbnail(of: filter)
             } catch {
-                Self.log.error("thumbnail: \(error.localizedDescription, privacy: .public)")
+                Self.log.error("thumbnail: \(error.localizedDescription, privacy: .private)")
             }
         }
     }
@@ -507,10 +564,8 @@ final class RecordingController: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 guard self.phase == .recording else { return }
-                self.elapsed = (self.session?.duration ?? 0) + (self.recordingMode == .cameraOnly
-                    ? self.cameraRecorder.recordedDuration : self.recorder.recordedDuration)
-                self.fileSize = (self.session?.fileSize ?? 0) + (self.recordingMode == .cameraOnly
-                    ? self.cameraRecorder.recordedFileSize : self.recorder.recordedFileSize)
+                self.elapsed = (self.session?.duration ?? 0) + self.activeRecorder.recordedDuration
+                self.fileSize = (self.session?.fileSize ?? 0) + self.activeRecorder.recordedFileSize
             }
         }
         RunLoop.main.add(t, forMode: .common)
@@ -520,6 +575,14 @@ final class RecordingController: ObservableObject {
     private func stopTicker() {
         ticker?.invalidate()
         ticker = nil
+    }
+
+    /// Asks for Screen & System Audio Recording the first time; macOS shows its
+    /// prompt when ScreenCaptureKit is first used.
+    nonisolated static func ensureScreenCaptureAccess() async -> Bool {
+        if CGPreflightScreenCaptureAccess() { return true }
+        _ = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        return CGPreflightScreenCaptureAccess()
     }
 
     private func ensureMicPermission() async -> Bool {

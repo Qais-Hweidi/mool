@@ -23,9 +23,21 @@ credentials*.json
 *.key
 *.pem
 
-# Website deployment metadata and bundled review binaries
-/website/.openai/
-/website/dist/review-build/*.zip
-
 # Private audit correspondence and submission materials
 /docs/youtube-audit/
+
+# Tool and editor state
+.wrangler/
+.dev.vars*
+node_modules/
+.claude/settings.local.json
+.claude/scheduled_tasks.lock
+.vscode/
+.idea/
+*.swp
+*.log
+
+# Local review notes and scratch recordings
+/review/
+/*.mov
+/*.mp4

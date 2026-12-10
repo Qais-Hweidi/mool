@@ -9,9 +9,14 @@ struct PopoverView: View {
     @ObservedObject var controller: RecordingController
     @ObservedObject var settings: Settings
     @ObservedObject private var launchAtLogin = LaunchAtLogin.shared
+    @ObservedObject private var audioDevices = AudioDevices.shared
+    @ObservedObject private var permissions = Permissions.shared
     @MoolViewState private var showingSettings = false
     @MoolViewState private var showingYouTubePolicy = false
     @MoolViewState private var contentHeight: CGFloat = 520
+    @MoolViewState private var checkingUpdate = false
+    @MoolViewState private var updateMessage: String?
+    @MoolViewState private var updateDownload: URL?
     var onCopyDiagnostics: () -> Void
     /// Laid-out content height. The app delegate resizes the popover to match.
     var onHeightChange: (CGFloat) -> Void = { _ in }
@@ -23,6 +28,8 @@ struct PopoverView: View {
 
                 if showingSettings {
                     settingsContent
+                } else if !permissions.introDone {
+                    PermissionsView(reopenControls: { controller.showControls?() })
                 } else {
                     Picker("", selection: $settings.mode) {
                         ForEach(CaptureMode.allCases) { Text($0.label).tag($0) }
@@ -176,7 +183,7 @@ struct PopoverView: View {
                 if settings.mode == .cameraOnly {
                     Label("Camera", systemImage: "video.fill")
                     Spacer()
-                    Text("1080p · 16:9").font(.caption).foregroundStyle(.secondary)
+                    Text("\(settings.cameraResolution.label) · 16:9").font(.caption).foregroundStyle(.secondary)
                 } else {
                     Toggle("Camera bubble", isOn: $settings.bubbleEnabled)
                         .disabled(controller.isBusy)
@@ -245,7 +252,10 @@ struct PopoverView: View {
                     .font(.callout)
             }
         }
-        .onChange(of: settings.bubbleEnabled) { Task { await controller.refreshBubble() } }
+        .onChange(of: settings.bubbleEnabled) { _, enabled in
+            if enabled { controller.showCameraBubble() }
+            else { Task { await controller.refreshBubble() } }
+        }
         .onChange(of: settings.mode) { Task { await controller.refreshBubble() } }
     }
 
@@ -260,7 +270,7 @@ struct PopoverView: View {
             Toggle("Microphone", isOn: $settings.micEnabled)
             if settings.micEnabled {
                 Picker("", selection: micBinding) {
-                    ForEach(AudioDevices.inputs, id: \.uniqueID) { device in
+                    ForEach(audioDevices.inputs, id: \.uniqueID) { device in
                         Text(device.localizedName).tag(device.uniqueID)
                     }
                 }
@@ -342,6 +352,22 @@ struct PopoverView: View {
     private var footer: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
+                Text("Version " + (ReleaseUpdate.installedVersion ?? "unknown"))
+                Spacer()
+                Button(checkingUpdate ? "Checking…" : "Check for Updates…") {
+                    Task { await checkForUpdates() }
+                }
+                .disabled(checkingUpdate)
+                .buttonStyle(ControlsLinkStyle())
+            }
+            .font(.caption)
+            if let updateMessage {
+                Text(updateMessage).font(.caption).foregroundStyle(.secondary)
+            }
+            if let updateDownload {
+                Link("Download update (.dmg)", destination: updateDownload).font(.caption)
+            }
+            HStack {
                 Button("Copy Diagnostics", action: onCopyDiagnostics)
                     .help("Copy app state and recent logs, and reveal the saved report in Finder.")
                 Spacer()
@@ -349,10 +375,34 @@ struct PopoverView: View {
             }
             .buttonStyle(ControlsLinkStyle())
             .font(.caption)
-            Button("Privacy & terms") { showingYouTubePolicy = true }
-                .buttonStyle(.plain)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            HStack {
+                Button("Privacy & terms") { showingYouTubePolicy = true }
+                    .buttonStyle(.plain)
+                Spacer()
+                Link("Built by Qais", destination: URL(string: "https://qaishweidi.com")!)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+    }
+
+    @MainActor
+    private func checkForUpdates() async {
+        guard !checkingUpdate else { return }
+        checkingUpdate = true
+        defer { checkingUpdate = false }
+        updateDownload = nil
+        updateMessage = nil
+        do {
+            switch try await ReleaseUpdate.check() {
+            case .current: updateMessage = "You’re up to date."
+            case .unpublished: updateMessage = "No public release is available yet."
+            case .download(let version, let url):
+                updateMessage = "Mool \(version) is available."
+                updateDownload = url
+            }
+        } catch {
+            updateMessage = error.localizedDescription
         }
     }
 

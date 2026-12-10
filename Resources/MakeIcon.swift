@@ -19,8 +19,6 @@ func drawIcon(in ctx: CGContext, size S: CGFloat) {
     ctx.addPath(plate)
     ctx.clip()
 
-    // One painter, used again inside the punched-out ring so the two can never
-    // drift apart and show a halo.
     func paintPlate() {
         let space = CGColorSpaceCreateDeviceRGB()
         let gradient = CGGradient(colorsSpace: space, colors: [
@@ -40,40 +38,39 @@ func drawIcon(in ctx: CGContext, size S: CGFloat) {
     }
     paintPlate()
 
-    // Screen. Origin chosen so the whole mark — screen plus the bubble hanging
-    // off its bottom-left corner — is optically centred on the plate.
-    let stroke = S * 0.050
-    let screen = CGRect(x: S * 0.334, y: S * 0.4065, width: S * 0.50, height: S * 0.355)
+    // Screen, centred on the plate: it's the shape the eye reads first. The
+    // bubble sits tucked into its bottom-left corner, the way Mool's camera
+    // bubble sits on the recorded screen.
+    let stroke = S * 0.046
+    let screenSize = CGSize(width: S * 0.46, height: S * 0.327)
+    let r = S * 0.124
+    let gap = S * 0.048
+    let screen = CGRect(x: (S - screenSize.width) / 2, y: (S - screenSize.height) / 2,
+                        width: screenSize.width, height: screenSize.height)
     let screenPath = CGPath(roundedRect: screen,
                             cornerWidth: S * 0.068, cornerHeight: S * 0.068, transform: nil)
+    let bubbleCenter = CGPoint(x: screen.minX + S * 0.035, y: screen.minY + S * 0.035)
+    let hole = CGRect(x: bubbleCenter.x - r - gap, y: bubbleCenter.y - r - gap,
+                      width: (r + gap) * 2, height: (r + gap) * 2)
+    let bubble = CGRect(x: bubbleCenter.x - r, y: bubbleCenter.y - r, width: r * 2, height: r * 2)
 
+    // Draw the cut screen and the bubble inside one transparency layer so the
+    // shadow follows their final shapes instead of being sliced off by the
+    // punched-out ring.
     ctx.setShadow(offset: CGSize(width: 0, height: -S * 0.012), blur: S * 0.05,
                   color: NSColor(white: 0, alpha: 0.28).cgColor)
+    ctx.beginTransparencyLayer(auxiliaryInfo: nil)
     ctx.setStrokeColor(NSColor.white.cgColor)
     ctx.setLineWidth(stroke)
     ctx.addPath(screenPath)
     ctx.strokePath()
-    ctx.setShadow(offset: .zero, blur: 0, color: nil)
-
-    // Bubble, punched through the screen's bottom-left corner.
-    let bubbleCenter = CGPoint(x: screen.minX, y: screen.minY)
-    let r = S * 0.135
-    let gap = S * 0.058
-
-    let hole = CGRect(x: bubbleCenter.x - r - gap, y: bubbleCenter.y - r - gap,
-                      width: (r + gap) * 2, height: (r + gap) * 2)
     ctx.setBlendMode(.clear)
     ctx.fillEllipse(in: hole)
     ctx.setBlendMode(.normal)
-    ctx.saveGState()
-    ctx.addEllipse(in: hole)
-    ctx.clip()
-    paintPlate()
-    ctx.restoreGState()
-
     ctx.setFillColor(NSColor.white.cgColor)
-    ctx.fillEllipse(in: CGRect(x: bubbleCenter.x - r, y: bubbleCenter.y - r,
-                               width: r * 2, height: r * 2))
+    ctx.fillEllipse(in: bubble)
+    ctx.endTransparencyLayer()
+    ctx.setShadow(offset: .zero, blur: 0, color: nil)
 
     // Record dot.
     let dot = r * 0.46

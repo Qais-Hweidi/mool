@@ -34,8 +34,6 @@ final class CameraEngine: NSObject, @unchecked Sendable {
 
     private(set) var device: AVCaptureDevice?
 
-    var isRunning: Bool { session.isRunning }
-
     /// R4: macOS Video Effects (Portrait, Background) composite *before* frames
     /// reach us. While either is on, macOS owns the background and Mool's own
     /// segmentation is switched off rather than stacked on top.
@@ -53,7 +51,7 @@ final class CameraEngine: NSObject, @unchecked Sendable {
         AVCaptureDevice.showSystemUserInterface(.videoEffects)
     }
 
-    func start(cameraOnly: Bool = true, profile: CameraProfile = .init()) async throws {
+    func start(cameraOnly: Bool, profile: CameraProfile = .init()) async throws {
         guard await Self.ensurePermission() else { throw Failure.denied }
         // Serialize startup with stop so quickly reopening a dismissed bubble
         // cannot observe the old session running and then let a queued stop win.

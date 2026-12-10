@@ -29,9 +29,9 @@ struct RecordingQualityTests {
     }
 
     @Test @MainActor func qualityDefaultsAndChangesSurviveRelaunch() throws {
-        let suite = "MoolQualityTests-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let test = try TestDefaults("MoolQualityTests")
+        defer { test.remove() }
+        let defaults = test.defaults
         let settings = Settings(defaults: defaults)
         #expect(settings.screenResolution == .native)
         #expect(settings.screenFrameRate == .fps60)
@@ -54,8 +54,10 @@ struct CameraQualityEncodingTests {
     @Test(arguments: [CameraProfile(resolution: .hd720, frameRate: .fps60),
                       CameraProfile(), CameraProfile(resolution: .uhd4K, frameRate: .fps30)])
     func cameraMovieUsesSelectedDimensionsAndFrameTiming(profile: CameraProfile) async throws {
-        let output = FileManager.default.temporaryDirectory.appendingPathComponent("MoolQuality-\(UUID().uuidString).mov")
-        defer { try? FileManager.default.removeItem(at: output) }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("MoolQuality-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let output = folder.appendingPathComponent("segment.mov")
         let context = try #require(CGContext(data: nil, width: profile.resolution.width,
             height: profile.resolution.height, bitsPerComponent: 8, bytesPerRow: 0,
             space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
@@ -64,6 +66,8 @@ struct CameraQualityEncodingTests {
         let frame = try #require(context.makeImage())
         let writer = try CameraMovieWriter(outputURL: output, captureMic: false, captureSystemAudio: false, profile: profile)
         defer { writer.cancel() }
+        let scratch = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        #expect(scratch.count == 1 && scratch[0].hasPrefix("Mool-camera-"))
         try writer.begin(at: .zero)
         for second in 0...1 {
             for _ in 0..<100 {
@@ -73,7 +77,12 @@ struct CameraQualityEncodingTests {
             }
             #expect(writer.duration > Double(second))
         }
-        _ = try await writer.finish()
+        async let first = writer.finish()
+        async let second = writer.finish()
+        let results = try await (first, second)
+        #expect(results.0 == output && results.1 == output)
+        #expect(try await writer.finish() == output)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == ["segment.mov"])
         let asset = AVURLAsset(url: output)
         let track = try #require(try await asset.loadTracks(withMediaType: .video).first)
         let size = try await track.load(.naturalSize)

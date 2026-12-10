@@ -46,6 +46,7 @@ final class RecordingToolbar: NSPanel {
         let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.followCursorDisplay() }
         }
+        timer.tolerance = 0.04
         RunLoop.main.add(timer, forMode: .common)
         displayTracker = timer
     }

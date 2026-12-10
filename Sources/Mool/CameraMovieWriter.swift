@@ -28,6 +28,7 @@ final class CameraMovieWriter: @unchecked Sendable {
     private let systemAudio: AVAssetWriterInput?
     private let context = CIContext(options: [.cacheIntermediates: false])
     private let lock = NSLock()
+    private var finishTask: Task<URL, Error>?
     private var origin: CMTime?
     private var lastVideo: CMTime?
     private var accepting = false
@@ -37,9 +38,12 @@ final class CameraMovieWriter: @unchecked Sendable {
     init(outputURL: URL, captureMic: Bool, captureSystemAudio: Bool, profile: CameraProfile = .init()) throws {
         self.outputURL = outputURL
         self.profile = profile
-        scratch = FileManager.default.temporaryDirectory
+        let scratch = outputURL.deletingLastPathComponent()
             .appendingPathComponent("Mool-camera-\(UUID().uuidString)", isDirectory: true)
+        self.scratch = scratch
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        var configured = false
+        defer { if !configured { try? FileManager.default.removeItem(at: scratch) } }
         workingURL = scratch.appendingPathComponent("capture.mov")
         writer = try AVAssetWriter(outputURL: workingURL, fileType: .mov)
         let settings: [String: Any] = [
@@ -70,6 +74,7 @@ final class CameraMovieWriter: @unchecked Sendable {
             guard writer.canAdd(input) else { throw Failure.setup }
             writer.add(input)
         }
+        configured = true
     }
 
     private static func audioInput() -> AVAssetWriterInput {
@@ -157,12 +162,22 @@ final class CameraMovieWriter: @unchecked Sendable {
     func cancel() {
         lock.withLock {
             accepting = false
-            writer.cancelWriting()
+            if writer.status == .writing { writer.cancelWriting() }
         }
         try? FileManager.default.removeItem(at: scratch)
     }
 
     func finish() async throws -> URL {
+        let task = lock.withLock {
+            if let finishTask { return finishTask }
+            let task = Task { try await self.finishOnce() }
+            finishTask = task
+            return task
+        }
+        return try await task.value
+    }
+
+    private func finishOnce() async throws -> URL {
         do {
             let shouldMix = try lock.withLock {
                 accepting = false

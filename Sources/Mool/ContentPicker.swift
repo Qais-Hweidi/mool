@@ -121,7 +121,7 @@ extension ContentPicker: SCContentSharingPickerObserver {
     }
 
     nonisolated func contentSharingPickerStartDidFailWithError(_ error: Error) {
-        Self.log.error("picker failed: \(error.localizedDescription, privacy: .public)")
+        Self.log.error("picker failed: \(error.localizedDescription, privacy: .private)")
         Task { @MainActor in self.finish(.failure(error)) }
     }
 }

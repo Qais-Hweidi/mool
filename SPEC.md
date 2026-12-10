@@ -49,7 +49,7 @@ escape is rewriting this layer on `AVAssetWriter`.
 **`SCContentFilter`** initializers available:
 - `init(display:excludingWindows:)` — full-screen mode, exclude our own chrome
 - `init(display:includingWindows:)` — window mode, include target + bubble
-- `init(desktopIndependentWindow:)` — camera-only mode
+- `init(desktopIndependentWindow:)` — audio source in camera-only mode
 
 **`SCContentSharingPicker`** (macOS 14+) — the system Screens / Windows panel.
 `didUpdateWith filter:` hands back an `SCContentFilter`; its `style` plus
@@ -78,13 +78,15 @@ hands-free profile; prefer a built-in or USB microphone for higher-quality audio
 
 ```
 mool/
-  Package.swift              // .macOS("15.2"), executableTarget
+  Package.swift              // .macOS("15.2"), app + Keychain helper targets
   make.sh                    // swift build → .app bundle → codesign
   Resources/Info.plist
   Sources/Mool/
     MoolApp.swift            // NSStatusItem, popover, app lifecycle
     RecordingController.swift// state machine, orchestrates the rest
     ScreenRecorder.swift     // SCStream + SCRecordingOutput + filter building
+    CameraRecorder.swift     // direct camera recording + SCK audio
+    CameraMovieWriter.swift  // HEVC writer and optional audio mix
     ContentPicker.swift      // SCContentSharingPicker → display/window choice
     CameraEngine.swift       // AVCaptureSession → CVPixelBuffer stream
     Segmenter.swift          // Vision mask + CIBlendWithMask compositing
@@ -94,12 +96,28 @@ mool/
     RecordingBackend.swift   // capture interface shared by screen/camera
     Hotkey.swift             // Carbon RegisterEventHotKey
     Settings.swift           // UserDefaults: bg image path, size, mic, mode
+    RecordingCountdown.swift // excluded countdown overlay
+    RecordingQuality*.swift  // profiles, supported sizes and quality controls
+    PopoverView.swift         // recording/settings controls
+    ControlsAppearance.swift // shared control styles
+    YouTubeAPI.swift          // metadata, resumable protocol and readiness
+    YouTubeAuth.swift         // OAuth, loopback callback and Keychain client
+    YouTubeUpload.swift       // durable upload lifecycle
+    YouTubeView.swift         // upload settings and actions
+    YouTubePolicy.swift       // consent and privacy text
+    Diagnostics.swift        // local diagnostics
+    LaunchAtLogin.swift      // login-item preference
+    MenubarIcon.swift        // status icon
+    main.swift               // entry point
+  Sources/MoolKeychainProtocol/ // authenticated XPC interface
+  Sources/MoolKeychainService/  // stable, separately signed login-keychain helper
+  Tests/MoolTests/              // Swift Testing suites
 ```
 
 ### Pipeline
 
 ```
-AVCaptureSession (built-in cam, 1080p30)
+AVCaptureSession (screen bubble: 720p30; camera-only: selected profile)
    └─ CVPixelBuffer
         └─ Segmenter  ── Vision(.balanced) ─→ grayscale mask
         │                                        │
@@ -111,7 +129,7 @@ AVCaptureSession (built-in cam, 1080p30)
 SCStream ── SCContentFilter ── captures display INCLUDING bubble panel
    ├─ capturesAudio = true          (system audio)
    ├─ captureMicrophone = true      (mic)
-   └─ SCRecordingOutput ─→ ~/Downloads/Mool-YYYY-MM-DD-HHmmss.mov (HEVC)
+   └─ SCRecordingOutput ─→ session folder ─→ chosen folder/Mool-YYYY-MM-DD-HHmmss.mov (HEVC)
 ```
 
 ### Content filters per mode
@@ -120,7 +138,7 @@ SCStream ── SCContentFilter ── captures display INCLUDING bubble panel
 |---|---|---|
 | Screen · display under cursor (default) or a picked display | `init(display:excludingApplications: [Mool], exceptingWindows: [bubble])` | full display |
 | Screen · picked window | `init(display:includingWindows: [target, bubble])` — `display` = the one containing the window's centre | target window frame |
-| Camera only | `init(desktopIndependentWindow: bubbleWindow)` | n/a |
+| Camera only | `CameraMovieWriter` writes processed camera frames; SCK captures optional audio only | n/a |
 
 Persisted as `source` (`kind` + `id`) and `sourceLabel` in `UserDefaults`. Window
 IDs survive a Mool relaunch as long as the window stays open; a closed window
@@ -141,17 +159,17 @@ toggle will exist and will flip *both*. Revisit only if it bothers you enough to
 justify the separate-track export path.
 
 **R2 — Window mode geometry.** `sourceRect` is fixed at stream start. Moving or
-resizing the target window mid-recording desyncs the crop.
+resizing the target window mid-recording desyncs the crop. On resume, the crop is refreshed but output dimensions stay fixed for the take.
 → Observe the window frame via AX/`SCShareableContent` polling and call
 `stream.updateConfiguration`, or simply lock the crop and note it in the UI.
-Ship the locked version first.
+Ship the locked version first. The bubble currently snaps to display corners, not window bounds; place it inside the selected window before recording. Automatic window-bound placement remains unimplemented.
 
 **R3 — Camera-only resolution.** Camera-only uses a centered 640×360 pt rectangular
 preview and writes the full 16:9 camera feed directly through `AVAssetWriter`,
 independent of preview size or display density. Settings offer 720p, 1080p, and
 4K at 30/60 fps where the camera supports that combination; defaults are 1080p/30.
 The screen-mode bubble remains 720p/30, and its size and position are restored
-when switching back. Camera startup failure blocks camera-only recording.
+when switching back. Camera startup failure blocks camera-only recording. Camera working files stay inside the recording session folder; mixing microphone and system audio still requires an export at stop.
 Screen resolution and FPS are configured separately, defaulting to Native/60.
 Quality choices persist and cannot change during a recording, including pauses.
 
@@ -186,8 +204,7 @@ to `.fast` or 2:1 frame skipping if needed. Instrument with `os_signpost`
 
 ## 6. Build & permissions setup
 
-`bash test.sh` runs synthetic camera-frame tests (16:9 edges, square crop and
-mirroring). The script supplies the Swift Testing search paths needed by CLT.
+`./test.sh` runs the Swift Testing suites for framing, recording sessions and controls, quality, destinations, and stubbed YouTube/OAuth behavior. The script supplies the Swift Testing search paths needed by CLT. Hardware capture and live Google flows require manual verification.
 
 **One-time: stable signing identity** (avoids re-granting Screen Recording on
 every rebuild — ad-hoc signatures change hash each build and TCC re-prompts):
@@ -195,7 +212,7 @@ every rebuild — ad-hoc signatures change hash each build and TCC re-prompts):
 > Keychain Access → Certificate Assistant → Create a Certificate…
 > Name `MoolDev`, Identity Type *Self Signed Root*, Certificate Type *Code Signing*
 
-Then `codesign -s MoolDev --force --deep Mool.app` in `make.sh`.
+`make.sh` signs the helper first, then the app with hardened runtime and camera/audio-input entitlements. It verifies the complete bundle without changing Keychain entries.
 
 **Info.plist keys:**
 - `NSCameraUsageDescription` — required, app crashes without it
@@ -235,8 +252,9 @@ against `SCWindow.windowID`.
   Both controls close when you click outside Mool or switch to another app.
 - Opening Mool from Finder or Spotlight shows the controls window immediately,
   including the first launch. Launch at login starts only the menu bar item,
-  with controls closed and the camera off. Opening controls or starting a recording enables
-  the camera preview according to the saved camera setting.
+  with controls closed and the camera off. **Hide Camera Bubble** hides the idle
+  preview even if controls are reopened. Starting a screen recording follows the
+  **Camera bubble** checkbox. Camera-only recording always opens its preview.
   YouTube state and Keychain access are deferred until controls are opened or
   recording with automatic upload is requested.
   The controls’ × and the window’s close button hide both controls and the bubble, stopping the camera without
@@ -252,7 +270,7 @@ against `SCWindow.windowID`.
 - **M2** — Mic (default to built-in 48 kHz) + system audio, `excludesCurrentProcessAudio`
 - **M3** — `BubbleWindow`: live camera, circular, draggable, S/M/L, corner snapping. Confirm burn-in appears in output
 - **M4** — `Segmenter`: none / blur / custom image, picker + `UserDefaults` persistence. *Perf budget R6.*
-- **M5** — Window mode: picker, `includingWindows:` + `sourceRect` crop, bubble constrained to window bounds
+- **M5** — Window mode: picker, `includingWindows:` + `sourceRect` crop, bubble constrained to window bounds (placement still pending; see R2)
 - **M6** — Global hotkey, 3-2-1 countdown, camera-only mode, stop control in menubar
 
 M1–M2 alone already beat Loom for your use case (no 5-min limit, retina, real

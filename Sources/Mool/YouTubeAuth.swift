@@ -131,6 +131,7 @@ private final class YouTubeOAuthCallback {
     private var continuation: CheckedContinuation<(String, String), any Error>?
     private var timeout: Task<Void, Never>?
     private var connections: [UUID: NWConnection] = [:]
+    private var connectionTimeouts: [UUID: Task<Void, Never>] = [:]
     private var redirect = ""
 
     func authorize(clientID: String, verifier: String, state: String) async throws -> (String, String) {
@@ -176,6 +177,10 @@ private final class YouTubeOAuthCallback {
                             guard let self, self.continuation != nil, self.connections.count < 8 else { connection.cancel(); return }
                             let id = UUID()
                             self.connections[id] = connection
+                            self.connectionTimeouts[id] = Task { [weak self] in
+                                do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                                self?.close(id)
+                            }
                             connection.start(queue: .main)
                             self.receive(connection, id: id, state: state, buffer: Data())
                         }
@@ -195,7 +200,7 @@ private final class YouTubeOAuthCallback {
     private func receive(_ connection: NWConnection, id: UUID, state: String, buffer: Data) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, complete, error in
             Task { @MainActor in
-                guard let self, self.continuation != nil else { connection.cancel(); return }
+                guard let self, self.continuation != nil, self.connections[id] != nil else { connection.cancel(); return }
                 var buffer = buffer
                 buffer.append(data ?? Data())
                 guard buffer.count <= 16384, error == nil else { self.close(id); return }
@@ -211,12 +216,16 @@ private final class YouTubeOAuthCallback {
                 connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in connection.cancel() })
                 // Leave this connection alive just long enough to deliver the page.
                 self.connections.removeValue(forKey: id)
+                self.connectionTimeouts.removeValue(forKey: id)?.cancel()
                 if let result { self.finish(result.map { ($0, self.redirect) }.mapError { $0 as any Error }) }
             }
         }
     }
 
-    private func close(_ id: UUID) { connections.removeValue(forKey: id)?.cancel() }
+    private func close(_ id: UUID) {
+        connections.removeValue(forKey: id)?.cancel()
+        connectionTimeouts.removeValue(forKey: id)?.cancel()
+    }
 
     private func finish(_ result: Result<(String, String), any Error>) {
         guard let continuation else { return }
@@ -226,6 +235,8 @@ private final class YouTubeOAuthCallback {
         listener = nil
         for connection in connections.values { connection.cancel() }
         connections.removeAll()
+        for task in connectionTimeouts.values { task.cancel() }
+        connectionTimeouts.removeAll()
         continuation.resume(with: result)
     }
 }

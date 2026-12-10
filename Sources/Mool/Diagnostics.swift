@@ -52,7 +52,10 @@ enum Diagnostics {
         let s = Settings.shared
         out.append("settings: mode=\(s.mode.rawValue) source=\(s.source) label=\"\(s.sourceLabel)\""
                    + " bubble=\(s.bubbleEnabled) bg=\(s.background.rawValue) mic=\(s.micEnabled) sys=\(s.systemAudioEnabled)"
-                   + " cursor=true")
+                   + " cursor=\(s.mode == .screen)"
+                   + " screen=\(s.screenResolution.label)/\(s.screenFrameRate.label)"
+                   + " camera=\(s.cameraResolution.label)/\(s.cameraFrameRate.label)"
+                   + " folder=\(s.recordingDirectory.path)")
         return out
     }
 
@@ -117,7 +120,7 @@ enum Diagnostics {
             try report.write(to: url, atomically: true, encoding: .utf8)
             return url
         } catch {
-            log.error("could not write diagnostics: \(error.localizedDescription, privacy: .public)")
+            log.error("could not write diagnostics: \(error.localizedDescription, privacy: .private)")
             return nil
         }
     }

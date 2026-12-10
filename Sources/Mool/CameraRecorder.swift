@@ -10,12 +10,16 @@ final class CameraRecorder: NSObject {
     private var audioStream: SCStream?
     private var audioOutput: CameraAudioOutput?
     private weak var bubble: BubbleWindow?
+    private var stopTask: Task<URL?, Error>?
+    private var audioStarting = false
+    private var audioStartError: Error?
     var onStreamEnded: ((URL?, Error) -> Void)?
 
     var recordedDuration: TimeInterval { movie?.duration ?? 0 }
     var recordedFileSize: Int { movie?.fileSize ?? 0 }
 
     func start(_ request: ScreenRecorder.Request, bubble: BubbleWindow) async throws {
+        stopTask = nil
         let movie = try CameraMovieWriter(outputURL: ScreenRecorder.newOutputURL(in: request.outputDirectory),
             captureMic: request.captureMic, captureSystemAudio: request.captureSystemAudio, profile: request.cameraProfile)
         self.movie = movie
@@ -49,7 +53,11 @@ final class CameraRecorder: NSObject {
                 }
                 audioOutput = output
                 audioStream = stream
+                audioStarting = true
+                audioStartError = nil
+                defer { audioStarting = false }
                 try await stream.startCapture()
+                if let audioStartError { throw audioStartError }
             }
             try movie.begin(at: CMClockGetTime(CMClockGetHostTimeClock()))
             bubble.setRecordingWriter(movie)
@@ -66,16 +74,23 @@ final class CameraRecorder: NSObject {
     }
 
     func stop() async throws -> URL? {
+        if let stopTask { return try await stopTask.value }
         bubble?.setRecordingWriter(nil)
         let stream = audioStream
+        let movie = movie
         audioStream = nil
-        try? await stream?.stopCapture()
-        defer {
-            movie = nil
-            audioOutput = nil
-            bubble = nil
+        let task = Task<URL?, Error> {
+            try? await stream?.stopCapture()
+            defer {
+                self.movie = nil
+                audioOutput = nil
+                bubble = nil
+            }
+            do { return try await movie?.finish() }
+            catch CameraMovieWriter.Failure.noFrames { return nil }
         }
-        return try await movie?.finish()
+        stopTask = task
+        return try await task.value
     }
 }
 
@@ -84,11 +99,16 @@ extension CameraRecorder: SCStreamDelegate {
         Task { @MainActor in
             guard self.audioStream === stream else { return }
             self.audioStream = nil
+            if self.audioStarting {
+                self.audioStartError = error
+                return
+            }
+            let onStreamEnded = self.onStreamEnded
             do {
                 let url = try await self.stop()
-                self.onStreamEnded?(url, error)
+                onStreamEnded?(url, error)
             } catch {
-                self.onStreamEnded?(nil, error)
+                onStreamEnded?(nil, error)
             }
         }
     }

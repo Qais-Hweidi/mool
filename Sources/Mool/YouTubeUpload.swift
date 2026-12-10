@@ -3,7 +3,7 @@ import Combine
 import Foundation
 
 /// One durable upload at a time. Recording locally remains available during an
-/// upload; another automatic upload waits until this job finishes or is dismissed.
+/// upload; another automatic upload can start after this job finishes or is dismissed.
 @MainActor
 final class YouTubeUpload: ObservableObject {
     static let shared = YouTubeUpload()
@@ -22,14 +22,17 @@ final class YouTubeUpload: ObservableObject {
         var videoID: String?
         var createdAt: Date?
         var options: YouTubeUploadOptions? // nil for jobs saved by older builds
+        var effectiveOptions: YouTubeUploadOptions { options ?? .init() }
     }
 
     @Published private(set) var job: Job?
     @Published private(set) var isWorking = false
+    @Published private(set) var canPause = false
     @Published private(set) var progress: Double = 0
     @Published private(set) var message: String?
     @Published private(set) var errorMessage: String?
     @Published private(set) var readyLink: URL?
+    @Published private(set) var readyPrivacy: YouTubePrivacy?
     @Published private(set) var readyTitle: String?
     var onUpdate: (() -> Void)?
     private var task: Task<Void, Never>?
@@ -50,6 +53,8 @@ final class YouTubeUpload: ObservableObject {
            let link = UserDefaults.standard.string(forKey: "youtubeReadyLink") {
             readyLink = URL(string: link)
             readyTitle = UserDefaults.standard.string(forKey: "youtubeReadyTitle")
+            readyPrivacy = UserDefaults.standard.string(forKey: "youtubeReadyPrivacy").flatMap(YouTubePrivacy.init(rawValue:))
+                ?? YouTubePrivacy.allCases.first { readyTitle?.hasPrefix("\($0.label) · ") == true }
         } else {
             clearReadyLink()
         }
@@ -71,7 +76,8 @@ final class YouTubeUpload: ObservableObject {
     private func clearReadyLink() {
         readyLink = nil
         readyTitle = nil
-        for key in ["youtubeReadyLink", "youtubeReadyTitle", "youtubeReadyDate"] {
+        readyPrivacy = nil
+        for key in ["youtubeReadyLink", "youtubeReadyTitle", "youtubeReadyDate", "youtubeReadyPrivacy"] {
             UserDefaults.standard.removeObject(forKey: key)
         }
     }
@@ -104,9 +110,6 @@ final class YouTubeUpload: ObservableObject {
     /// Called before capture so a missing account never silently turns an
     /// explicitly requested automatic upload into a local-only recording.
     func prepareRecording() async throws {
-        guard YouTubePolicy.hasConsent else {
-            throw YouTubeError(message: "Review and agree to Mool’s privacy policy and YouTube terms in Settings first.")
-        }
         guard storageAvailable else { throw YouTubeError(message: "YouTube upload storage is unavailable. Unlock Keychain and reopen Mool.") }
         guard job == nil, !isWorking else {
             throw RecordingPreparationError.uploadPending
@@ -131,14 +134,11 @@ final class YouTubeUpload: ObservableObject {
 
     func resume() {
         guard job != nil, !isWorking, !auth.isConnecting else { return }
-        guard YouTubePolicy.hasConsent else {
-            errorMessage = "Review and agree to Mool’s privacy policy and YouTube terms before resuming."
-            return
-        }
         errorMessage = nil
         isWorking = true
+        canPause = true
         task = Task {
-            defer { isWorking = false; task = nil; onUpdate?() }
+            defer { isWorking = false; canPause = false; task = nil; onUpdate?() }
             do {
                 guard auth.channelID == job?.channelID else {
                     throw YouTubeError(message: "Connect the YouTube channel originally selected for this recording to resume its upload.")
@@ -169,7 +169,7 @@ final class YouTubeUpload: ObservableObject {
         }
     }
 
-    func pause() { task?.cancel() }
+    func pause() { if canPause { task?.cancel() } }
 
     /// Only forgets tracking; never deletes the local file or a YouTube video.
     func dismiss() {
@@ -216,10 +216,6 @@ final class YouTubeUpload: ObservableObject {
         NSPasteboard.general.setString(readyLink.absoluteString, forType: .string)
     }
 
-    var readyPrivacy: YouTubePrivacy? {
-        YouTubePrivacy.allCases.first { readyTitle?.hasPrefix("\($0.label) · ") == true }
-    }
-
     /// Dismiss the completed result from the controls, keeping both video copies.
     func dismissReadyLink() {
         clearReadyLink()
@@ -231,9 +227,19 @@ final class YouTubeUpload: ObservableObject {
         if let job { try YouTubeKeychain.save(job, account: "upload") }
     }
 
+    nonisolated static func readChunk(file: FileHandle, offset: Int64, count: Int) async throws -> Data {
+        try await Task.detached(priority: .utility) {
+            try file.seek(toOffset: UInt64(offset))
+            guard let data = try file.read(upToCount: count), data.count == count else {
+                throw YouTubeError(message: "The local recording could not be read. Your original file has not been changed.")
+            }
+            return data
+        }.value
+    }
+
     private func run() async throws {
         guard let initial = job else { return }
-        let options = initial.options ?? YouTubeUploadOptions()
+        let options = initial.effectiveOptions
         let title = options.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? String(initial.file.deletingPathExtension().lastPathComponent.replacingOccurrences(of: "<", with: "").replacingOccurrences(of: ">", with: "").prefix(100))
             : options.title
@@ -266,11 +272,9 @@ final class YouTubeUpload: ObservableObject {
                     guard offset < initial.size else {
                         throw YouTubeError(message: "YouTube received the file but hasn't confirmed the upload. Resume to check again.")
                     }
-                    try file.seek(toOffset: UInt64(offset))
                     let count = Int(min(Int64(YouTubeAPI.chunkSize), initial.size - offset))
-                    guard let data = try file.read(upToCount: count), data.count == count else {
-                        throw YouTubeError(message: "The local recording could not be read. Your original file has not been changed.")
-                    }
+                    let data = try await Self.readChunk(file: file, offset: offset, count: count)
+                    try Task.checkCancellation()
                     response = try await api.chunk(session: session, body: data, offset: offset, size: initial.size)
                     if case .offset(let next) = response, next <= offset {
                         throw YouTubeError(message: "YouTube did not accept the video chunk. Resume to retry.")
@@ -288,6 +292,8 @@ final class YouTubeUpload: ObservableObject {
             if let video = try await api.video(id: id), let link = try video.readyURL(privacy: options.privacy) {
                 readyTitle = "\(options.privacy.label) · \(title)"
                 readyLink = link
+                readyPrivacy = options.privacy
+                UserDefaults.standard.set(options.privacy.rawValue, forKey: "youtubeReadyPrivacy")
                 UserDefaults.standard.set(link.absoluteString, forKey: "youtubeReadyLink")
                 UserDefaults.standard.set(readyTitle, forKey: "youtubeReadyTitle")
                 UserDefaults.standard.set(Date(), forKey: "youtubeReadyDate")

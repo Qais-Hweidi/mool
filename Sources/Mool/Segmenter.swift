@@ -66,7 +66,9 @@ final class Segmenter: @unchecked Sendable {
     private var windowsSinceStepUp = Int.max
 
     private var cachedBGPath: String?
+    private var cachedBGExtent: CGRect?
     private var cachedBG: CIImage?
+    private var retryBackgroundAfter = ContinuousClock.now
 
     /// Returns a `sidePx`-wide image, square for the bubble or 16:9 for camera-only.
     func render(_ frame: PixelFrame, config: Config, sidePx: CGFloat) -> CGImage? {
@@ -82,13 +84,12 @@ final class Segmenter: @unchecked Sendable {
 
         var composited = square
         if config.background != .none {
-            if let mask = mask(for: square) {
-                let bg = background(config, source: square) ?? square
+            if let bg = background(config, source: square), let mask = mask(for: square) {
                 let blend = CIFilter.blendWithMask()
                 blend.inputImage = square
                 blend.backgroundImage = bg
                 blend.maskImage = mask
-                composited = blend.outputImage ?? square
+                composited = blend.outputImage ?? blurred(square)
             } else {
                 // No mask at all (Vision failing, nothing cached). Never fall
                 // through to the raw feed — that leaks the room the user asked
@@ -217,9 +218,15 @@ final class Segmenter: @unchecked Sendable {
             return blurred(source)
         case .image:
             guard let path = config.imagePath else { return nil }
-            if cachedBGPath != path || cachedBG?.extent != extent {
+            if cachedBGPath != path || cachedBGExtent != extent ||
+                (cachedBG == nil && ContinuousClock.now >= retryBackgroundAfter) {
                 cachedBG = Self.loadImage(path, fitting: extent)
+                    .flatMap { context.createCGImage($0, from: extent) }
+                    .map { CIImage(cgImage: $0).transformed(by:
+                        CGAffineTransform(translationX: extent.minX, y: extent.minY)) }
                 cachedBGPath = path
+                cachedBGExtent = extent
+                if cachedBG == nil { retryBackgroundAfter = .now + .seconds(5) }
             }
             return cachedBG
         }

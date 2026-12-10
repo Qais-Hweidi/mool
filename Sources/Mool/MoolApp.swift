@@ -21,6 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let controller = RecordingController()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if AppLocation.offerMoveIfNeeded() { return }
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.autosaveName = "MoolStatusItem"
         statusItem.button?.image = MenubarIcon.image(recording: false)
@@ -56,8 +57,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         controller.contextMenu = { [weak self] in
-            self?.closeControls()
-            return self?.makeMenu() ?? NSMenu()
+            self?.makeMenu() ?? NSMenu()
         }
         controller.bubbleClicked = { [weak self] in self?.togglePopover() }
         controller.showControls = { [weak self] in
@@ -100,7 +100,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
 
-        Self.log.notice("launch\n\(self.diagnosticsLines().joined(separator: "\n"), privacy: .public)")
+        Self.log.notice("launch\n\(self.diagnosticsLines().joined(separator: "\n"), privacy: .private)")
         installDiagnosticsSignal()
     }
 
@@ -193,9 +193,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func statusItemClicked() {
-        // Right-click: context menu (Record / Controls / Quit).
+        // Right-click opens the same menu as the camera bubble.
         if NSApp.currentEvent?.type == .rightMouseUp {
-            closeControls()
             statusItem.menu = makeMenu()
             statusItem.button?.performClick(nil)
             statusItem.menu = nil   // left-click keeps opening the popover
@@ -321,6 +320,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         controls.target = self
         menu.addItem(controls)
 
+        if !controller.isBusy {
+            let visible = controller.bubble?.isVisible == true
+            let bubble = NSMenuItem(title: visible ? "Hide Camera Bubble" : "Show Camera Bubble",
+                                    action: visible ? #selector(menuHideBubble) : #selector(menuShowBubble),
+                                    keyEquivalent: "")
+            bubble.target = self
+            menu.addItem(bubble)
+        }
+
         menu.addItem(.separator())
         let diag = NSMenuItem(title: "Copy Diagnostics", action: #selector(copyDiagnostics),
                               keyEquivalent: "")
@@ -336,6 +344,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func menuToggleRecord() { controller.toggle() }
+    @objc private func menuHideBubble() { controller.hideCameraBubble() }
+    @objc private func menuShowBubble() { controller.showCameraBubble() }
     @objc private func menuShowControls() { showPopover() }
 
     private func closeControls() {

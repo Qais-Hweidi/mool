@@ -33,6 +33,30 @@ struct CameraFramingTests {
         #expect(try rgb(image, x: 1260) == [255, 0, 0])
     }
 
+    @Test(arguments: [Optional<String>.none, "/missing-mool-background.png"])
+    func missingBackgroundBlursInsteadOfShowingRawFrame(path: String?) throws {
+        let frame = try makeFrame()
+        let segmenter = Segmenter()
+        let raw = try #require(segmenter.render(frame, config: .init(widescreen: true), sidePx: 1280))
+        let hidden = try #require(segmenter.render(frame,
+            config: .init(background: .image, imagePath: path, widescreen: true), sidePx: 1280))
+        #expect(try rgb(raw, x: 200) == [0, 255, 0])
+        let edge = try rgb(hidden, x: 200)
+        #expect(edge[0] > 30 && edge[1] < 240)
+    }
+
+    @Test func previewKeepsOnlyLatestFrameDuringUIStall() throws {
+        let frame = try makeFrame()
+        let first = try #require(Segmenter().render(frame, config: .init(), sidePx: 100))
+        let last = try #require(Segmenter().render(frame, config: .init(), sidePx: 200))
+        let slot = LatestPreviewFrame()
+        #expect(slot.offer(first))
+        for _ in 0..<100 { #expect(!slot.offer(last)) }
+        #expect(slot.take()?.width == 200)
+        #expect(slot.take() == nil)
+        #expect(slot.offer(first))
+    }
+
     private func makeFrame() throws -> PixelFrame {
         var buffer: CVPixelBuffer?
         let status = CVPixelBufferCreate(kCFAllocatorDefault, 1280, 720,
