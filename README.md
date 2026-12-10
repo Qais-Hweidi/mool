@@ -42,8 +42,8 @@ Maintainers with a Developer ID Application certificate can optionally set
 
 For each release, bump the three-part version in `Resources/Info.plist`, build
 both DMGs, and attach them to a public GitHub Release tagged `vX.Y.Z`. The
-website lives in the `mool/` folder of the my-site repo: update its download
-links, copy the DMGs into `mool/downloads/`, and deploy that folder. **Settings → Check for Updates…** queries the
+website lives in the `mool/` folder of the my-site repo; its download links
+point at the release files, so update the version there. **Settings → Check for Updates…** queries the
 latest public GitHub release on demand and offers the matching DMG for manual
 installation. Private and draft releases are invisible to the app.
 
