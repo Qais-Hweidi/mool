@@ -57,8 +57,8 @@ installation. Private and draft releases are invisible to the app.
 - `SPEC.md`: design and implementation notes.
 - `docs/youtube-internals.md`: how YouTube uploads, sign-in and Keychain storage work.
 
-Local build output, recordings, deployment metadata, and review app binaries are
-excluded from version control.
+Local build output, recordings and deployment metadata are excluded from version
+control.
 
 ## License
 

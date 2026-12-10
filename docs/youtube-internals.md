@@ -57,17 +57,19 @@ local credentials, pending-upload data and the saved link; it keeps local and
 YouTube videos. If offline, retry or revoke under
 [Google account connections](https://myaccount.google.com/connections).
 
-Your Google Cloud project controls its OAuth audience and publishing status.
-For these YouTube scopes, an External project in Testing normally issues refresh
-tokens that expire after seven days. Reinstalling Mool does not extend that period.
+Each user's own Google Cloud project controls its OAuth audience and publishing
+status. The setup guide has users publish it (In production) without submitting
+it for verification: Google then shows an unverified-app warning at sign-in and
+caps the project at 100 accounts, but refresh tokens don't expire after a week.
+An External project left in Testing issues refresh tokens that expire after
+seven days, and reinstalling Mool does not extend that period.
 
 **Unlisted uploads require a YouTube API audit.** For unverified API projects
 created after July 28, 2020, YouTube restricts API uploads to private viewing.
 OAuth consent verification and the YouTube API audit are separate. Mool detects
 non-unlisted results and offers Studio/check-again, never a falsely ready link.
 The audit requires Google's approval and cannot be completed by a CLI command.
-Keep audit submissions, reviewer correspondence, account details and evidence
-outside this repository.
+Each user applies for their own project; Mool has no shared, audited project.
 
 ## Privacy and consent
 
